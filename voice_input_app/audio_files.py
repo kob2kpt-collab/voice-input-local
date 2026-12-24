@@ -4,8 +4,15 @@ import tempfile
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Iterator
 
 from .logger import get_logger
+
+if TYPE_CHECKING:
+    from av.audio.frame import AudioFrame
+    from av.audio.stream import AudioStream
+    from av.container.input import InputContainer
+    from av.packet import Packet
 
 log = get_logger("audio_files")
 
@@ -62,6 +69,53 @@ def get_media_duration_seconds(path: Path) -> float:
     return 0.0
 
 
+def _is_empty_alac_packet(packet: Packet) -> bool:
+    # An empty uncompressed ALAC element has a count and an end tag, with no PCM data.
+    if packet.size != 8:
+        return False
+    data = bytes(packet)
+    channel_element = data[0] >> 5
+    has_sample_count = data[2] & 0x10
+    is_uncompressed = data[2] & 0x02
+    sample_count = (int.from_bytes(data[2:7], "big") >> 1) & 0xFFFFFFFF
+    end_tag = (int.from_bytes(data[6:8], "big") >> 6) & 0b111
+    return (
+        channel_element in (0, 1, 3)
+        and has_sample_count
+        and is_uncompressed
+        and sample_count == 0
+        and end_tag == 0b111
+    )
+
+
+def _decode_audio_frames(container: InputContainer, stream: AudioStream) -> Iterator[AudioFrame]:
+    if stream.codec_context.name != "alac":
+        yield from container.decode(stream)
+        return
+
+    from av.error import InvalidDataError
+
+    packets = iter(container.demux(stream))
+    for packet in packets:
+        try:
+            frames = packet.decode()
+        except InvalidDataError:
+            if not _is_empty_alac_packet(packet):
+                raise
+
+            # PyAV supplies a dummy packet at EOF to flush decoded frames.
+            flush_packet = next(packets, None)
+            if flush_packet is not None and (
+                flush_packet.size or flush_packet.pts is not None or flush_packet.dts is not None
+            ):
+                raise
+            log.warning("Skipping empty final ALAC packet (pts=%s)", packet.pts)
+            if flush_packet is not None:
+                yield from flush_packet.decode()
+            return
+        yield from frames
+
+
 def convert_media_to_wav_16k_mono(path: Path) -> tuple[Path, float]:
     """Decode the first audio stream and write a temporary 16 kHz mono WAV."""
     try:
@@ -86,7 +140,7 @@ def convert_media_to_wav_16k_mono(path: Path) -> tuple[Path, float]:
             dst.setnchannels(1)
             dst.setsampwidth(2)
             dst.setframerate(16000)
-            for frame in container.decode(stream):
+            for frame in _decode_audio_frames(container, stream):
                 frames = resampler.resample(frame)
                 if frames is None:
                     continue
